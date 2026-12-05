@@ -1316,7 +1316,7 @@ class MainWindow(Gtk.ApplicationWindow):
         self.explore_directory = explore_directory or media_directory
         self.explore_directory_features = explore_directory_features
         self.photo_drive = photo_drive or self.explore_directory or media_directory
-        self.set_default_size(1200, 1600)
+        self.set_default_size(1028, 768)
         # Initialize best.json path (under ~/.config/gtk-apps/gtk-photos/)
         from .config_paths import best_file
 
