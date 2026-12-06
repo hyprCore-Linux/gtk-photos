@@ -209,6 +209,91 @@ def bind_gtk_window_aspect_ratio(window: Gtk.Window):
     window.connect('notify::default-height', _enforce)
 
 
+def zoom_viewer_window(window: Gtk.Window, factor: float) -> None:
+    """Resize a viewer by ``factor`` without changing its aspect ratio."""
+    width = window.get_width()
+    height = window.get_height()
+    if width < 2 or height < 2:
+        width = window.get_default_width()
+        height = window.get_default_height()
+    if width < 2 or height < 2:
+        return
+    new_w = int(round(width * factor))
+    new_h = int(round(height * factor))
+    longer = max(new_w, new_h)
+    if longer < 160:
+        scale = 160 / longer
+        new_w = max(1, int(round(new_w * scale)))
+        new_h = max(1, int(round(new_h * scale)))
+    elif longer > 2400:
+        scale = 2400 / longer
+        new_w = max(1, int(round(new_w * scale)))
+        new_h = max(1, int(round(new_h * scale)))
+    enforcing = getattr(window, "_aspect_enforcing", False)
+    window._aspect_enforcing = True  # type: ignore[attr-defined]
+    window.set_default_size(new_w, new_h)
+    window._aspect_enforcing = enforcing  # type: ignore[attr-defined]
+    _hypr_resize_window(window.get_title() or "", width, height, new_w, new_h)
+
+
+def _hypr_resize_window(title: str, old_w: int, old_h: int, new_w: int, new_h: int) -> None:
+    """Apply a zoom resize on Hyprland and keep the window centered."""
+    if not title or not os.environ.get("HYPRLAND_INSTANCE_SIGNATURE"):
+        return
+    try:
+        raw = subprocess.check_output(["hyprctl", "clients", "-j"], text=True, timeout=2)
+        clients = json.loads(raw)
+    except (OSError, subprocess.TimeoutExpired, json.JSONDecodeError):
+        return
+    match = None
+    for client in clients:
+        if client.get("title") != title:
+            continue
+        cls = (client.get("class") or "") + (client.get("initialClass") or "")
+        if (
+            "GtkPhotos" in cls
+            or "gtk-photos" in cls.lower()
+            or "gtkphotos" in cls.lower()
+        ):
+            match = client
+            break
+    if match is None:
+        return
+    at = match.get("at") or [0, 0]
+    address = match.get("address") or ""
+    if not address:
+        return
+    target = address if str(address).startswith("address:") else f"address:{address}"
+    x = int(at[0]) - (new_w - old_w) // 2
+    y = int(at[1]) - (new_h - old_h) // 2
+    # Hyprland 0.56 with a Lua config ignores the old resizewindowpixel words.
+    resize = (
+        f"hl.dsp.window.resize({{ x = {new_w}, y = {new_h}, "
+        f'relative = false, window = "{target}" }})'
+    )
+    move = (
+        f"hl.dsp.window.move({{ x = {x}, y = {y}, "
+        f'relative = false, window = "{target}" }})'
+    )
+    try:
+        subprocess.run(
+            ["hyprctl", "dispatch", resize],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=2,
+            check=False,
+        )
+        subprocess.run(
+            ["hyprctl", "dispatch", move],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=2,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return
+
+
 def set_gtk_window_aspect_ratio(window: Gtk.Window, width: int, height: int):
     """Set the aspect ratio enforced during window resize."""
     if width > 0 and height > 0:
@@ -266,6 +351,17 @@ class ImageViewerWindow(Gtk.Window):
         click_ctrl.set_propagation_phase(Gtk.PropagationPhase.CAPTURE)
         click_ctrl.connect('pressed', self._on_viewer_click)
         main_box.add_controller(click_ctrl)
+
+        # Drag the picture to move the window. A click still focuses it.
+        drag_ctrl = Gtk.GestureDrag.new()
+        drag_ctrl.set_button(1)
+        drag_ctrl.connect("drag-begin", self._on_viewer_drag_begin)
+        main_box.add_controller(drag_ctrl)
+
+        scroll = Gtk.EventControllerScroll.new(Gtk.EventControllerScrollFlags.VERTICAL)
+        scroll.set_propagation_phase(Gtk.PropagationPhase.CAPTURE)
+        scroll.connect("scroll", self._on_zoom_scroll)
+        self.add_controller(scroll)
         
         # Load initial image
         self.load_image(filepath)
@@ -300,6 +396,27 @@ class ImageViewerWindow(Gtk.Window):
     def _on_pointer_enter(self, controller, x, y):
         self._focus_this_viewer()
     
+    def _on_viewer_drag_begin(self, gesture, x, y):
+        """Start a compositor move so the picture can be dragged."""
+        surface = self.get_surface()
+        event = gesture.get_current_event()
+        if surface is None or event is None:
+            return
+        device = event.get_device()
+        if device is None:
+            return
+        try:
+            surface.begin_move(device, 1, x, y, event.get_time())
+        except Exception:
+            return
+
+    def _on_zoom_scroll(self, _controller, _dx, dy):
+        """Scroll up zooms in, scroll down zooms out, keeping the picture's shape."""
+        if not dy:
+            return True
+        zoom_viewer_window(self, 1.1 if dy < 0 else 1 / 1.1)
+        return True
+
     def _on_viewer_click(self, gesture, n_press, x, y):
         self._focus_this_viewer()
     
@@ -886,6 +1003,26 @@ def open_file_with_chromium(
         const player = document.getElementById('player');
         wrap.addEventListener('mouseenter', () => {{ player.controls = true; }});
         wrap.addEventListener('mouseleave', () => {{ player.controls = false; }});
+        // Scroll zooms the window and keeps the current shape.
+        window.addEventListener('wheel', (ev) => {{
+            ev.preventDefault();
+            const factor = ev.deltaY < 0 ? 1.1 : 1 / 1.1;
+            const cw = window.outerWidth;
+            const ch = window.outerHeight;
+            if (!cw || !ch) return;
+            let nw = Math.round(cw * factor);
+            let nh = Math.round(ch * factor);
+            const longer = Math.max(nw, nh);
+            let scale = 1;
+            if (longer < 160) scale = 160 / longer;
+            else if (longer > 2400) scale = 2400 / longer;
+            nw = Math.max(1, Math.round(nw * scale));
+            nh = Math.max(1, Math.round(nh * scale));
+            window.resizeTo(nw, nh);
+            window.moveBy(Math.round((cw - nw) / 2), Math.round((ch - nh) / 2));
+            // Hyprland ignores resizeTo. The title tells window-manager.py the new size.
+            document.title = {json.dumps(video_name)} + '\\u2060' + nw + 'x' + nh;
+        }}, {{passive: false}});
     </script>
 </body>
 </html>"""
@@ -995,11 +1132,12 @@ class ThumbnailWidget(Gtk.FlowBoxChild):
         vbox.set_margin_start(8)
         vbox.set_margin_end(8)
         
-        # Create image widget for thumbnail
+        # Picture, not Image: Image shrinks a pixbuf down to icon size.
         self.image = Gtk.Picture()
-        self.image.set_size_request(THUMBNAIL_SIZE, THUMBNAIL_SIZE)
-        self.image.set_content_fit(Gtk.ContentFit.COVER)
+        self.image.set_content_fit(Gtk.ContentFit.CONTAIN)
         self.image.set_can_shrink(False)
+        self.image.set_halign(Gtk.Align.CENTER)
+        self.image.set_valign(Gtk.Align.END)
         
         vbox.append(self.image)
         
@@ -1100,13 +1238,22 @@ class ThumbnailWidget(Gtk.FlowBoxChild):
         return f"{start_part}...{end_part}{ext}"
     
     def set_thumbnail(self, pixbuf):
-        """Set the thumbnail pixbuf."""
-        if pixbuf:
-            self.image.set_pixbuf(pixbuf)
-        else:
-            # Use placeholder
-            placeholder = create_placeholder_thumbnail()
-            self.image.set_pixbuf(placeholder)
+        """Show the preview at the pixbuf's own width and height."""
+        if not pixbuf:
+            pixbuf = create_placeholder_thumbnail()
+        self.image.set_pixbuf(pixbuf)
+        self.image.set_size_request(pixbuf.get_width(), pixbuf.get_height())
+
+    def set_thumbnail_file(self, path: str):
+        """Load a cached preview on the UI thread."""
+        pixbuf = None
+        if path and os.path.isfile(path):
+            try:
+                from gi.repository import GdkPixbuf
+                pixbuf = GdkPixbuf.Pixbuf.new_from_file(path)
+            except Exception:
+                pixbuf = None
+        self.set_thumbnail(pixbuf)
     
     def update_star_icon(self, show: bool):
         """Update star icon visibility."""
@@ -1378,6 +1525,7 @@ class MainWindow(Gtk.ApplicationWindow):
         # Create tabs for images and videos
         self.images_flowbox = Gtk.FlowBox()
         self.images_flowbox.set_selection_mode(Gtk.SelectionMode.MULTIPLE)
+        self.images_flowbox.set_homogeneous(False)
         self.images_flowbox.set_max_children_per_line(5)
         self.images_flowbox.set_column_spacing(8)
         self.images_flowbox.set_row_spacing(8)
@@ -1389,6 +1537,7 @@ class MainWindow(Gtk.ApplicationWindow):
         
         self.videos_flowbox = Gtk.FlowBox()
         self.videos_flowbox.set_selection_mode(Gtk.SelectionMode.MULTIPLE)
+        self.videos_flowbox.set_homogeneous(False)
         self.videos_flowbox.set_max_children_per_line(5)
         self.videos_flowbox.set_column_spacing(8)
         self.videos_flowbox.set_row_spacing(8)
@@ -1588,12 +1737,14 @@ class MainWindow(Gtk.ApplicationWindow):
     def _generate_and_set_thumbnail(self, widget: ThumbnailWidget, filepath: str, is_video: bool):
         """Generate thumbnail and update widget (runs in background thread)."""
         if is_video:
-            pixbuf = generate_video_thumbnail(filepath)
+            generate_video_thumbnail(filepath)
         else:
-            pixbuf = generate_image_thumbnail(filepath)
-        
-        # Update UI from main thread
-        GLib.idle_add(widget.set_thumbnail, pixbuf)
+            generate_image_thumbnail(filepath)
+        # Load the cached JPEG on the UI thread. A pixbuf made in this
+        # worker does not paint in the widget.
+        from .thumbnailer import THUMBNAIL_SIZE, _cache_file
+        cached = str(_cache_file(filepath, THUMBNAIL_SIZE))
+        GLib.idle_add(widget.set_thumbnail_file, cached)
     
     def _on_images_selection_changed(self, flowbox):
         """Handle selection change in images FlowBox."""
@@ -1960,6 +2111,11 @@ class MainWindow(Gtk.ApplicationWindow):
         # Pagination controls
         pagination_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
         
+        self.explore_first_btn = Gtk.Button(label="First")
+        self.explore_first_btn.connect('clicked', self._on_explore_first_clicked)
+        self.explore_first_btn.set_sensitive(False)
+        pagination_box.append(self.explore_first_btn)
+
         self.explore_prev_btn = Gtk.Button(label="Previous")
         self.explore_prev_btn.connect('clicked', self._on_explore_prev_clicked)
         self.explore_prev_btn.set_sensitive(False)
@@ -1972,6 +2128,11 @@ class MainWindow(Gtk.ApplicationWindow):
         self.explore_next_btn.connect('clicked', self._on_explore_next_clicked)
         self.explore_next_btn.set_sensitive(False)
         pagination_box.append(self.explore_next_btn)
+
+        self.explore_last_btn = Gtk.Button(label="Last")
+        self.explore_last_btn.connect('clicked', self._on_explore_last_clicked)
+        self.explore_last_btn.set_sensitive(False)
+        pagination_box.append(self.explore_last_btn)
         
         header_box.append(pagination_box)
         main_container.append(header_box)
@@ -1979,6 +2140,7 @@ class MainWindow(Gtk.ApplicationWindow):
         # FlowBox for thumbnails
         self.explore_flowbox = Gtk.FlowBox()
         self.explore_flowbox.set_selection_mode(Gtk.SelectionMode.NONE)  # No selection in Explore tab
+        self.explore_flowbox.set_homogeneous(False)
         self.explore_flowbox.set_max_children_per_line(5)
         self.explore_flowbox.set_column_spacing(8)
         self.explore_flowbox.set_row_spacing(8)
@@ -1987,9 +2149,9 @@ class MainWindow(Gtk.ApplicationWindow):
         self.explore_flowbox.set_halign(Gtk.Align.FILL)
         self.explore_flowbox.set_valign(Gtk.Align.FILL)
         
-        
         # Scrolled window for thumbnails
-        explore_scrolled = Gtk.ScrolledWindow()
+        self.explore_scrolled = Gtk.ScrolledWindow()
+        explore_scrolled = self.explore_scrolled
         explore_scrolled.set_child(self.explore_flowbox)
         explore_scrolled.set_policy(Gtk.PolicyType.AUTOMATIC, Gtk.PolicyType.AUTOMATIC)
         explore_scrolled.set_hexpand(True)
@@ -2073,6 +2235,11 @@ class MainWindow(Gtk.ApplicationWindow):
         # Pagination controls
         pagination_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
         
+        self.best_first_btn = Gtk.Button(label="First")
+        self.best_first_btn.connect('clicked', self._on_best_first_clicked)
+        self.best_first_btn.set_sensitive(False)
+        pagination_box.append(self.best_first_btn)
+
         self.best_prev_btn = Gtk.Button(label="Previous")
         self.best_prev_btn.connect('clicked', self._on_best_prev_clicked)
         self.best_prev_btn.set_sensitive(False)
@@ -2085,6 +2252,11 @@ class MainWindow(Gtk.ApplicationWindow):
         self.best_next_btn.connect('clicked', self._on_best_next_clicked)
         self.best_next_btn.set_sensitive(False)
         pagination_box.append(self.best_next_btn)
+
+        self.best_last_btn = Gtk.Button(label="Last")
+        self.best_last_btn.connect('clicked', self._on_best_last_clicked)
+        self.best_last_btn.set_sensitive(False)
+        pagination_box.append(self.best_last_btn)
         
         header_box.append(pagination_box)
         main_container.append(header_box)
@@ -2092,6 +2264,7 @@ class MainWindow(Gtk.ApplicationWindow):
         # FlowBox for thumbnails
         self.best_flowbox = Gtk.FlowBox()
         self.best_flowbox.set_selection_mode(Gtk.SelectionMode.NONE)  # No selection in Best tab
+        self.best_flowbox.set_homogeneous(False)
         self.best_flowbox.set_max_children_per_line(5)
         self.best_flowbox.set_column_spacing(8)
         self.best_flowbox.set_row_spacing(8)
@@ -2101,7 +2274,8 @@ class MainWindow(Gtk.ApplicationWindow):
         self.best_flowbox.set_valign(Gtk.Align.FILL)
         
         # Scrolled window for thumbnails
-        best_scrolled = Gtk.ScrolledWindow()
+        self.best_scrolled = Gtk.ScrolledWindow()
+        best_scrolled = self.best_scrolled
         best_scrolled.set_child(self.best_flowbox)
         best_scrolled.set_policy(Gtk.PolicyType.AUTOMATIC, Gtk.PolicyType.AUTOMATIC)
         best_scrolled.set_hexpand(True)
@@ -2247,8 +2421,10 @@ class MainWindow(Gtk.ApplicationWindow):
             thread.start()
         
         self.best_page_label.set_text(f"Page {self.best_current_page} of {total_pages} ({total_items} total)")
+        self.best_first_btn.set_sensitive(self.best_current_page > 1)
         self.best_prev_btn.set_sensitive(self.best_current_page > 1)
         self.best_next_btn.set_sensitive(self.best_current_page < total_pages)
+        self.best_last_btn.set_sensitive(self.best_current_page < total_pages)
     
     def _on_best_search_changed(self, entry):
         """Handle path filter in Best tab."""
@@ -2275,11 +2451,28 @@ class MainWindow(Gtk.ApplicationWindow):
         self.best_random_mode = button.get_active()
         self._apply_best_filters()
     
+    def _scroll_results_to_top(self, scrolled):
+        """After a page change, show the first row instead of the old scroll position."""
+        def jump():
+            adj = scrolled.get_vadjustment()
+            if adj is not None:
+                adj.set_value(adj.get_lower())
+            return False
+        GLib.idle_add(jump)
+
+    def _on_best_first_clicked(self, button):
+        """Jump to the first page of the Best tab."""
+        if self.best_current_page > 1:
+            self.best_current_page = 1
+            self._apply_best_filters(reset_page=False)
+            self._scroll_results_to_top(self.best_scrolled)
+
     def _on_best_prev_clicked(self, button):
         """Handle Previous button click in Best tab."""
         if self.best_current_page > 1:
             self.best_current_page -= 1
             self._apply_best_filters(reset_page=False)
+            self._scroll_results_to_top(self.best_scrolled)
     
     def _on_best_next_clicked(self, button):
         """Handle Next button click in Best tab."""
@@ -2288,6 +2481,16 @@ class MainWindow(Gtk.ApplicationWindow):
         if self.best_current_page < total_pages:
             self.best_current_page += 1
             self._apply_best_filters(reset_page=False)
+            self._scroll_results_to_top(self.best_scrolled)
+
+    def _on_best_last_clicked(self, button):
+        """Jump to the last page of the Best tab."""
+        total_items = len(self.best_filtered_files)
+        total_pages = (total_items + self.best_items_per_page - 1) // self.best_items_per_page if total_items > 0 else 1
+        if self.best_current_page < total_pages:
+            self.best_current_page = total_pages
+            self._apply_best_filters(reset_page=False)
+            self._scroll_results_to_top(self.best_scrolled)
     
     def _add_to_best(self, filepath: str):
         """Add a file to best.json."""
@@ -2465,8 +2668,10 @@ class MainWindow(Gtk.ApplicationWindow):
         
         # Update pagination controls
         self.explore_page_label.set_text(f"Page {self.explore_current_page} of {total_pages} ({total_items} total)")
+        self.explore_first_btn.set_sensitive(self.explore_current_page > 1)
         self.explore_prev_btn.set_sensitive(self.explore_current_page > 1)
         self.explore_next_btn.set_sensitive(self.explore_current_page < total_pages)
+        self.explore_last_btn.set_sensitive(self.explore_current_page < total_pages)
     
     def _on_explore_search_changed(self, entry):
         """Handle search filter text change."""
@@ -2499,11 +2704,19 @@ class MainWindow(Gtk.ApplicationWindow):
         self.explore_random_mode = button.get_active()
         self._apply_explore_filters()
     
+    def _on_explore_first_clicked(self, button):
+        """Jump to the first page of the Explore tab."""
+        if self.explore_current_page > 1:
+            self.explore_current_page = 1
+            self._apply_explore_filters(reset_page=False)
+            self._scroll_results_to_top(self.explore_scrolled)
+
     def _on_explore_prev_clicked(self, button):
         """Handle Previous button click in Explore tab."""
         if self.explore_current_page > 1:
             self.explore_current_page -= 1
             self._apply_explore_filters(reset_page=False)
+            self._scroll_results_to_top(self.explore_scrolled)
     
     def _on_explore_next_clicked(self, button):
         """Handle Next button click in Explore tab."""
@@ -2512,6 +2725,16 @@ class MainWindow(Gtk.ApplicationWindow):
         if self.explore_current_page < total_pages:
             self.explore_current_page += 1
             self._apply_explore_filters(reset_page=False)
+            self._scroll_results_to_top(self.explore_scrolled)
+
+    def _on_explore_last_clicked(self, button):
+        """Jump to the last page of the Explore tab."""
+        total_items = len(self.explore_filtered_files)
+        total_pages = (total_items + self.explore_items_per_page - 1) // self.explore_items_per_page if total_items > 0 else 1
+        if self.explore_current_page < total_pages:
+            self.explore_current_page = total_pages
+            self._apply_explore_filters(reset_page=False)
+            self._scroll_results_to_top(self.explore_scrolled)
     
     def _shutdown(self):
         """Clean shutdown: kill all processes, stop threads, close windows."""

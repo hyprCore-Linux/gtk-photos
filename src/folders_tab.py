@@ -44,9 +44,10 @@ class FolderPreviewWidget(Gtk.FlowBoxChild):
         vbox.set_margin_end(2)
 
         self.image = Gtk.Picture()
-        self.image.set_size_request(thumbnail_size, thumbnail_size)
-        self.image.set_content_fit(Gtk.ContentFit.COVER)
-        self.image.set_can_shrink(True)
+        self.image.set_content_fit(Gtk.ContentFit.CONTAIN)
+        self.image.set_can_shrink(False)
+        self.image.set_halign(Gtk.Align.CENTER)
+        self.image.set_valign(Gtk.Align.END)
         vbox.append(self.image)
 
         name_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=2)
@@ -79,13 +80,19 @@ class FolderPreviewWidget(Gtk.FlowBoxChild):
         self.add_controller(gesture)
 
     def set_thumbnail_file(self, path: str | None):
-        """Load from cached JPEG on disk (GTK loads lazily — lower RAM)."""
+        """Show the cached preview at its own aspect ratio."""
+        pixbuf = None
         if path and os.path.isfile(path):
-            self.image.set_filename(path)
-        else:
-            self.image.set_pixbuf(
-                create_placeholder_thumbnail(self._thumbnail_size)
-            )
+            try:
+                from gi.repository import GdkPixbuf
+
+                pixbuf = GdkPixbuf.Pixbuf.new_from_file(path)
+            except Exception:
+                pixbuf = None
+        if pixbuf is None:
+            pixbuf = create_placeholder_thumbnail(self._thumbnail_size)
+        self.image.set_pixbuf(pixbuf)
+        self.image.set_size_request(pixbuf.get_width(), pixbuf.get_height())
 
     def _on_pressed(self, gesture, n_press, x, y):
         if n_press != 1:
@@ -177,6 +184,10 @@ class FoldersPanel:
         header.append(filter_box)
 
         pagination_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        self._first_btn = Gtk.Button(label="First")
+        self._first_btn.connect("clicked", self._on_first_clicked)
+        self._first_btn.set_sensitive(False)
+        pagination_box.append(self._first_btn)
         self._prev_btn = Gtk.Button(label="Previous")
         self._prev_btn.connect("clicked", self._on_prev_clicked)
         self._prev_btn.set_sensitive(False)
@@ -187,6 +198,10 @@ class FoldersPanel:
         self._next_btn.connect("clicked", self._on_next_clicked)
         self._next_btn.set_sensitive(False)
         pagination_box.append(self._next_btn)
+        self._last_btn = Gtk.Button(label="Last")
+        self._last_btn.connect("clicked", self._on_last_clicked)
+        self._last_btn.set_sensitive(False)
+        pagination_box.append(self._last_btn)
         header.append(pagination_box)
 
         status_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
@@ -212,7 +227,8 @@ class FoldersPanel:
         self.flowbox.set_hexpand(True)
         self.flowbox.set_vexpand(True)
 
-        scrolled = Gtk.ScrolledWindow()
+        self._scrolled = Gtk.ScrolledWindow()
+        scrolled = self._scrolled
         scrolled.set_child(self.flowbox)
         scrolled.set_policy(Gtk.PolicyType.AUTOMATIC, Gtk.PolicyType.AUTOMATIC)
         scrolled.set_hexpand(True)
@@ -235,8 +251,10 @@ class FoldersPanel:
                 self._spinner.set_visible(False)
         sensitive = not loading
         self._search_entry.set_sensitive(sensitive)
+        self._first_btn.set_sensitive(sensitive and self._current_page > 1)
         self._prev_btn.set_sensitive(sensitive and self._current_page > 1)
         self._next_btn.set_sensitive(sensitive)
+        self._last_btn.set_sensitive(sensitive)
 
     def load(self):
         self._set_loading_ui(True, "Waiting: scanning folders on Photos drive…")
@@ -338,8 +356,7 @@ class FoldersPanel:
             f"Page {self._current_page} of {total_pages} ({total_items} folders)"
         )
         if not self._scanning:
-            self._prev_btn.set_sensitive(self._current_page > 1)
-            self._next_btn.set_sensitive(self._current_page < total_pages)
+            self._set_page_buttons(total_pages)
 
     def _finish_loading(self):
         self._set_loading_ui(False)
@@ -356,8 +373,7 @@ class FoldersPanel:
             if total_items > 0
             else 1
         )
-        self._prev_btn.set_sensitive(self._current_page > 1)
-        self._next_btn.set_sensitive(self._current_page < total_pages)
+        self._set_page_buttons(total_pages)
 
     def _on_thumbnail_ready(self):
         self._pending_thumbnails -= 1
@@ -374,21 +390,53 @@ class FoldersPanel:
         self._filter_text = entry.get_text()
         self._apply_filters(reset_page=True)
 
+    def _scroll_to_top(self):
+        def jump():
+            adj = self._scrolled.get_vadjustment()
+            if adj is not None:
+                adj.set_value(adj.get_lower())
+            return False
+        GLib.idle_add(jump)
+
+    def _page_count(self) -> int:
+        total_items = len(self._filtered_previews)
+        if total_items <= 0:
+            return 1
+        return (total_items + self._items_per_page - 1) // self._items_per_page
+
+    def _set_page_buttons(self, total_pages: int):
+        on_first = self._current_page > 1
+        on_last = self._current_page < total_pages
+        self._first_btn.set_sensitive(on_first)
+        self._prev_btn.set_sensitive(on_first)
+        self._next_btn.set_sensitive(on_last)
+        self._last_btn.set_sensitive(on_last)
+
+    def _on_first_clicked(self, _button):
+        if self._current_page > 1:
+            self._current_page = 1
+            self._apply_filters(reset_page=False)
+            self._scroll_to_top()
+
     def _on_prev_clicked(self, _button):
         if self._current_page > 1:
             self._current_page -= 1
             self._apply_filters(reset_page=False)
+            self._scroll_to_top()
 
     def _on_next_clicked(self, _button):
-        total_items = len(self._filtered_previews)
-        total_pages = (
-            (total_items + self._items_per_page - 1) // self._items_per_page
-            if total_items > 0
-            else 1
-        )
+        total_pages = self._page_count()
         if self._current_page < total_pages:
             self._current_page += 1
             self._apply_filters(reset_page=False)
+            self._scroll_to_top()
+
+    def _on_last_clicked(self, _button):
+        total_pages = self._page_count()
+        if self._current_page < total_pages:
+            self._current_page = total_pages
+            self._apply_filters(reset_page=False)
+            self._scroll_to_top()
 
     def _generate_thumbnail(
         self,

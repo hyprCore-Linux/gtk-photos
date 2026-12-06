@@ -1,13 +1,99 @@
 """Thumbnail generation for images and videos."""
 
+import hashlib
 import os
 import subprocess
 import tempfile
 from pathlib import Path
 from gi.repository import GdkPixbuf, GLib
 
+from .config_paths import cache_dir
 
-THUMBNAIL_SIZE = 200  # Size in pixels for thumbnails
+
+THUMBNAIL_SIZE = 200  # Longest side of a preview, in pixels
+
+
+def media_thumbnail_dir() -> Path:
+    """``~/.cache/gtk-apps/gtk-photos/media`` — not ``/tmp``."""
+    path = cache_dir() / "media"
+    path.mkdir(parents=True, exist_ok=True)
+    return path
+
+
+def _cache_file(filepath: str, size: int) -> Path:
+    st = os.stat(filepath)
+    raw = f"{os.path.abspath(filepath)}|{st.st_mtime_ns}|{st.st_size}|{size}"
+    name = hashlib.sha256(raw.encode()).hexdigest()
+    return media_thumbnail_dir() / f"{name}.jpg"
+
+
+def thumbnail_is_cached(filepath: str, size: int = THUMBNAIL_SIZE) -> bool:
+    """True when this file already has a preview JPEG in the media cache."""
+    try:
+        dest = _cache_file(filepath, size)
+    except OSError:
+        return False
+    return dest.is_file() and dest.stat().st_size > 0
+
+
+def _load_cached(filepath: str, size: int):
+    dest = _cache_file(filepath, size)
+    if not dest.is_file() or dest.stat().st_size <= 0:
+        return None
+    try:
+        return GdkPixbuf.Pixbuf.new_from_file(str(dest))
+    except GLib.Error:
+        return None
+
+
+def _flatten(pixbuf: GdkPixbuf.Pixbuf) -> GdkPixbuf.Pixbuf:
+    if not pixbuf.get_has_alpha():
+        return pixbuf
+    width = pixbuf.get_width()
+    height = pixbuf.get_height()
+    flat = GdkPixbuf.Pixbuf.new(GdkPixbuf.Colorspace.RGB, False, 8, width, height)
+    flat.fill(0xFFFFFFFF)
+    pixbuf.composite(
+        flat, 0, 0, width, height, 0, 0, 1, 1, GdkPixbuf.InterpType.NEAREST, 255
+    )
+    return flat
+
+
+def _store_cached(pixbuf: GdkPixbuf.Pixbuf, filepath: str, size: int) -> None:
+    dest = _cache_file(filepath, size)
+    part = dest.with_name(f"{dest.name}.{os.getpid()}.part")
+    try:
+        _flatten(pixbuf).savev(str(part), "jpeg", ["quality"], ["85"])
+        os.replace(part, dest)
+    except (GLib.Error, OSError) as exc:
+        if part.exists():
+            part.unlink()
+        print(f"Error caching thumbnail for {filepath}: {exc}")
+
+
+def _oriented(pixbuf: GdkPixbuf.Pixbuf) -> GdkPixbuf.Pixbuf:
+    apply = getattr(pixbuf, "apply_embedded_orientation", None)
+    if apply is None:
+        return pixbuf
+    try:
+        return apply()
+    except GLib.Error:
+        return pixbuf
+
+
+def _fit(pixbuf: GdkPixbuf.Pixbuf, size: int) -> GdkPixbuf.Pixbuf:
+    """Scale so the longest side is ``size``. Width and height stay in proportion."""
+    width = max(1, pixbuf.get_width())
+    height = max(1, pixbuf.get_height())
+    if width >= height:
+        new_width = size
+        new_height = max(1, int(round(height * size / width)))
+    else:
+        new_height = size
+        new_width = max(1, int(round(width * size / height)))
+    if new_width == width and new_height == height:
+        return pixbuf
+    return pixbuf.scale_simple(new_width, new_height, GdkPixbuf.InterpType.BILINEAR)
 
 
 def _get_video_duration_seconds(filepath: str):
@@ -40,23 +126,13 @@ def generate_image_thumbnail(filepath: str, size: int = THUMBNAIL_SIZE) -> GdkPi
     Returns:
         GdkPixbuf.Pixbuf object with the thumbnail, or None on error
     """
+    cached = _load_cached(filepath, size)
+    if cached is not None:
+        return cached
     try:
-        pixbuf = GdkPixbuf.Pixbuf.new_from_file(filepath)
-        
-        # Calculate scaling to maintain aspect ratio
-        width = pixbuf.get_width()
-        height = pixbuf.get_height()
-        
-        if width > height:
-            new_width = size
-            new_height = int((height * size) / width)
-        else:
-            new_height = size
-            new_width = int((width * size) / height)
-        
-        # Scale the pixbuf
-        scaled = pixbuf.scale_simple(new_width, new_height, GdkPixbuf.InterpType.BILINEAR)
-        return scaled
+        pixbuf = _fit(_oriented(GdkPixbuf.Pixbuf.new_from_file(filepath)), size)
+        _store_cached(pixbuf, filepath, size)
+        return pixbuf
     except Exception as e:
         print(f"Error generating thumbnail for {filepath}: {e}")
         return None
@@ -74,11 +150,14 @@ def generate_video_thumbnail(filepath: str, size: int = THUMBNAIL_SIZE) -> GdkPi
     Returns:
         GdkPixbuf.Pixbuf object with the thumbnail, or None on error
     """
+    cached = _load_cached(filepath, size)
+    if cached is not None:
+        return cached
     try:
-        # Use ffmpeg to extract a single frame, ideally near the middle of the clip
-        with tempfile.NamedTemporaryFile(suffix='.jpg', delete=False) as tmp_file:
-            tmp_path = tmp_file.name
-        
+        # Write the frame straight into the cache. ffmpeg must not use /tmp.
+        dest = _cache_file(filepath, size)
+        # The name must end in .jpg or ffmpeg will not write a picture.
+        part = dest.with_name(f".{dest.stem}.{os.getpid()}.jpg")
         try:
             duration = _get_video_duration_seconds(filepath)
             if duration is not None and duration > 0:
@@ -96,9 +175,9 @@ def generate_video_thumbnail(filepath: str, size: int = THUMBNAIL_SIZE) -> GdkPi
                     [
                         '-i', filepath,
                         '-vframes', '1',
-                        '-vf', f'scale={size}:-1',
+                        '-vf', f'scale={size}:{size}:force_original_aspect_ratio=decrease',
                         '-y',
-                        tmp_path,
+                        str(part),
                     ]
                 )
                 return subprocess.run(
@@ -119,24 +198,22 @@ def generate_video_thumbnail(filepath: str, size: int = THUMBNAIL_SIZE) -> GdkPi
             
             if (
                 result.returncode == 0
-                and os.path.exists(tmp_path)
-                and os.path.getsize(tmp_path) > 0
+                and part.is_file()
+                and part.stat().st_size > 0
             ):
-                pixbuf = GdkPixbuf.Pixbuf.new_from_file(tmp_path)
-                os.unlink(tmp_path)  # Clean up temp file
-                return pixbuf
-            else:
-                if os.path.exists(tmp_path):
-                    os.unlink(tmp_path)
-                return None
-                
+                os.replace(part, dest)
+                return GdkPixbuf.Pixbuf.new_from_file(str(dest))
+            if part.exists():
+                part.unlink()
+            return None
+
         except subprocess.TimeoutExpired:
-            if os.path.exists(tmp_path):
-                os.unlink(tmp_path)
+            if part.exists():
+                part.unlink()
             return None
         except Exception as e:
-            if os.path.exists(tmp_path):
-                os.unlink(tmp_path)
+            if part.exists():
+                part.unlink()
             print(f"Error generating video thumbnail for {filepath}: {e}")
             return None
             
