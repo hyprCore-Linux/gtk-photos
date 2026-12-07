@@ -107,17 +107,10 @@ class FolderPreviewWidget(Gtk.FlowBoxChild):
             pass
 
         def open_file(cx=x, cy=y, mouse=click_mouse):
-            from .window import open_file_with_chromium, open_image_with_constraints
+            from .window import open_image_with_constraints, open_video_viewer
 
             if self.is_video:
-                open_file_with_chromium(
-                    self.sample_path,
-                    self._parent_window,
-                    click_widget=self,
-                    click_x=cx,
-                    click_y=cy,
-                    click_mouse=mouse,
-                )
+                open_video_viewer(self.sample_path, self._parent_window)
             else:
                 open_image_with_constraints(
                     self.sample_path, self._parent_window

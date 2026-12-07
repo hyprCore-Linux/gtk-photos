@@ -485,7 +485,156 @@ class ImageViewerWindow(Gtk.Window):
             return True
         
         return False
-    
+
+
+_video_sound_css_loaded = False
+
+
+def _ensure_video_sound_css() -> None:
+    global _video_sound_css_loaded
+    if _video_sound_css_loaded:
+        return
+    provider = Gtk.CssProvider()
+    provider.load_from_string(
+        "button.gtk-photos-sound {"
+        " background: rgba(0, 0, 0, 0.62);"
+        " color: white;"
+        " border-radius: 6px;"
+        " padding: 4px 10px;"
+        "}"
+    )
+    display = Gdk.Display.get_default()
+    if display is not None:
+        Gtk.StyleContext.add_provider_for_display(
+            display,
+            provider,
+            Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION,
+        )
+    _video_sound_css_loaded = True
+
+
+class VideoViewerWindow(Gtk.Window):
+    """GTK video window. Drag the picture to move it. Sound starts off."""
+
+    def __init__(self, filepath: str, parent_window=None):
+        super().__init__(title=os.path.basename(filepath))
+        self.filepath = filepath
+        self._parent = parent_window
+        self._fell_back = False
+        if parent_window is not None:
+            try:
+                app = parent_window.get_application()
+            except Exception:
+                app = None
+            if app is not None:
+                self.set_application(app)
+        self.set_modal(False)
+
+        video_width, video_height = get_video_dimensions(filepath)
+        if video_width and video_height:
+            window_width, window_height = viewer_window_size_from_media_dimensions(
+                video_width, video_height
+            )
+        else:
+            window_width, window_height = default_portrait_9_16_window_size()
+        self.set_default_size(window_width, window_height)
+        bind_gtk_window_aspect_ratio(self)
+        set_gtk_window_aspect_ratio(self, window_width, window_height)
+
+        _ensure_video_sound_css()
+        overlay = Gtk.Overlay()
+        self.set_child(overlay)
+
+        self.stream = Gtk.MediaFile.new_for_filename(filepath)
+        self.stream.set_loop(True)
+        self.stream.set_volume(1.0)
+        self.stream.set_muted(True)
+        self.stream.connect("notify::error", self._on_stream_error)
+
+        picture = Gtk.Picture.new_for_paintable(self.stream)
+        picture.set_content_fit(Gtk.ContentFit.CONTAIN)
+        picture.set_hexpand(True)
+        picture.set_vexpand(True)
+        # WindowHandle turns a drag on the picture into a compositor window move.
+        handle = Gtk.WindowHandle()
+        handle.set_child(picture)
+        overlay.set_child(handle)
+
+        self.sound_button = Gtk.Button(label="Sound off")
+        self.sound_button.add_css_class("gtk-photos-sound")
+        self.sound_button.set_halign(Gtk.Align.END)
+        self.sound_button.set_valign(Gtk.Align.START)
+        self.sound_button.set_margin_top(8)
+        self.sound_button.set_margin_end(8)
+        self.sound_button.connect("clicked", self._toggle_sound)
+        overlay.add_overlay(self.sound_button)
+
+        scroll = Gtk.EventControllerScroll.new(Gtk.EventControllerScrollFlags.VERTICAL)
+        scroll.set_propagation_phase(Gtk.PropagationPhase.CAPTURE)
+        scroll.connect("scroll", self._on_zoom_scroll)
+        self.add_controller(scroll)
+
+        keys = Gtk.EventControllerKey()
+        keys.set_propagation_phase(Gtk.PropagationPhase.CAPTURE)
+        keys.connect("key-pressed", self._on_key_pressed)
+        self.add_controller(keys)
+
+        self.connect("map", self._on_map)
+
+    def _on_map(self, _window):
+        self.stream.play()
+
+    def _toggle_sound(self, *_args):
+        muted = not bool(self.stream.get_muted())
+        self.stream.set_muted(muted)
+        if not muted:
+            self.stream.set_volume(1.0)
+        self.sound_button.set_label("Sound off" if muted else "Sound on")
+
+    def _on_zoom_scroll(self, _controller, _dx, dy):
+        if not dy:
+            return True
+        zoom_viewer_window(self, 1.1 if dy < 0 else 1 / 1.1)
+        return True
+
+    def _on_key_pressed(self, _controller, keyval, _keycode, _state):
+        if keyval in (Gdk.KEY_m, Gdk.KEY_M):
+            self._toggle_sound()
+            return True
+        if keyval == Gdk.KEY_Escape:
+            self.close()
+            return True
+        return False
+
+    def _on_stream_error(self, stream, _pspec):
+        if self._fell_back or stream.get_error() is None:
+            return
+        self._fell_back = True
+        print(f"Video playback failed ({stream.get_error()}); opening in Chromium")
+        path = self.filepath
+        parent = self._parent
+        GLib.idle_add(self._fallback_to_chromium, path, parent)
+
+    def _fallback_to_chromium(self, path, parent):
+        self.close()
+        open_file_with_chromium(path, parent)
+        return False
+
+
+def open_video_viewer(filepath: str, parent_window=None):
+    """Open a video in a draggable GTK window. Sound starts off."""
+    if not os.path.isabs(filepath):
+        filepath = os.path.abspath(filepath)
+    viewer = VideoViewerWindow(filepath, parent_window)
+    if parent_window and hasattr(parent_window, "_image_viewer_windows"):
+        parent_window._image_viewer_windows.append(viewer)
+        viewer.connect(
+            "close-request",
+            lambda w: parent_window._image_viewer_windows.remove(w)
+            if w in parent_window._image_viewer_windows
+            else None,
+        )
+    viewer.present()
 
 
 def open_image_with_constraints(filepath: str, parent_window=None, image_list: list = None, current_index: int = 0):
@@ -925,7 +1074,7 @@ def open_file_with_chromium(
     click_y: float | None = None,
     click_mouse: tuple[int, int] | None = None,
 ):
-    """Open a video file in Chromium; no sound; longer side at most VIEWER_MAX_LARGER_SIDE."""
+    """Open a video file in Chromium. Sound starts off. Longer side at most VIEWER_MAX_LARGER_SIDE."""
     # Ensure filepath is absolute
     if not os.path.isabs(filepath):
         filepath = os.path.abspath(filepath)
@@ -988,8 +1137,19 @@ def open_file_with_chromium(
         }}
         #wrap {{
             width: 100%; height: 100%;
+            -webkit-app-region: drag;
         }}
-        video {{ width: 100%; height: 100%; object-fit: contain; }}
+        video {{
+            width: 100%; height: 100%; object-fit: contain;
+            -webkit-app-region: drag;
+        }}
+        #sound {{
+            position: absolute; top: 8px; right: 8px; z-index: 2;
+            -webkit-app-region: no-drag;
+            border: 0; border-radius: 6px; padding: 6px 10px;
+            background: rgba(0, 0, 0, 0.55); color: white;
+            font: 13px sans-serif; cursor: pointer;
+        }}
     </style>
 </head>
 <body>
@@ -997,12 +1157,31 @@ def open_file_with_chromium(
         <video id="player" autoplay muted loop playsinline>
             <source src="{html.escape(file_uri)}" type="{video_mime}">
         </video>
+        <button id="sound" type="button">Sound off</button>
     </div>
     <script>
         const wrap = document.getElementById('wrap');
         const player = document.getElementById('player');
+        const sound = document.getElementById('sound');
+        function showSound() {{
+            sound.textContent = player.muted ? 'Sound off' : 'Sound on';
+        }}
+        function toggleSound() {{
+            player.muted = !player.muted;
+            showSound();
+        }}
+        sound.addEventListener('click', (ev) => {{
+            ev.stopPropagation();
+            toggleSound();
+        }});
         wrap.addEventListener('mouseenter', () => {{ player.controls = true; }});
         wrap.addEventListener('mouseleave', () => {{ player.controls = false; }});
+        window.addEventListener('keydown', (ev) => {{
+            if (ev.key === 'm' || ev.key === 'M') {{
+                ev.preventDefault();
+                toggleSound();
+            }}
+        }});
         // Scroll zooms the window and keeps the current shape.
         window.addEventListener('wheel', (ev) => {{
             ev.preventDefault();
@@ -1043,7 +1222,6 @@ def open_file_with_chromium(
             '--new-window',
             '--allow-file-access-from-files',
             '--autoplay-policy=no-user-gesture-required',
-            '--mute-audio',
         ]
 
         _log_opening('Chromium')
@@ -1290,14 +1468,7 @@ class ThumbnailWidget(Gtk.FlowBoxChild):
         parent = self._get_parent_window()
         if click_mouse is None:
             click_mouse = _mouse_screen_position()
-        open_file_with_chromium(
-            self.filepath,
-            parent,
-            click_widget=self,
-            click_x=click_x,
-            click_y=click_y,
-            click_mouse=click_mouse,
-        )
+        open_video_viewer(self.filepath, parent)
 
     def on_gesture_pressed(self, gesture, n_press, x, y):
         """Handle click gesture for selection."""
